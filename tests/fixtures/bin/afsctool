@@ -3,4 +3,9 @@
 # to the file named by MATEZ_TEST_AFSCTOOL_LOG so tests can assert which
 # files would be compressed.
 printf '%s\n' "$@" >>"${MATEZ_TEST_AFSCTOOL_LOG:?}"
+# Mimic afsctool's threaded mode, which prints a false failure on stdout for
+# each file argument.
+for arg in "$@"; do
+  [[ "${arg}" == -* ]] || printf 'Unable to compress file %s.\n' "${arg}"
+done
 exit "${MATEZ_TEST_AFSCTOOL_EXIT:-0}"

@@ -153,6 +153,22 @@ setup() {
   ! grep -qF "outside.eml" "$MATEZ_TEST_AFSCTOOL_LOG"
 }
 
+@test "init skips empty files, hides afsctool stdout, and reports files left uncompressed" {
+  printf 'one' >"$MESSAGES_DIR/a.eml"
+  printf 'two' >"$MESSAGES_DIR/b.eml"
+  : >"$MESSAGES_DIR/empty.eml"
+
+  run "$MATEZ" init -d "$MESSAGES_DIR"
+  [ "$status" -eq 0 ]
+
+  grep -qF "$MESSAGES_DIR/a.eml" "$MATEZ_TEST_AFSCTOOL_LOG"
+  ! grep -qF "empty.eml" "$MATEZ_TEST_AFSCTOOL_LOG"
+  [[ "$output" == *"compressing 2 .eml files"* ]]
+  [[ "$output" != *"Unable to compress"* ]]
+  # The stub never compresses, so the rescan must report both files.
+  [[ "$output" == *"2 .eml files are still uncompressed"* ]]
+}
+
 @test "init is idempotent and releases its lock" {
   printf 'one' >"$MESSAGES_DIR/a.eml"
 

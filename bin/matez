@@ -393,8 +393,10 @@ used_kb() {
 }
 
 #######################################
-# Populates a nameref array with uncompressed .eml paths in a single NUL-safe
-# directory walk. Additional arguments are forwarded to find.
+# Populates a nameref array with uncompressed, non-empty .eml paths in a single
+# NUL-safe directory walk. afsctool skips empty files, so they are excluded to
+# avoid re-queuing them on every pass. Additional arguments are forwarded to
+# find.
 #######################################
 find_uncompressed_eml() {
   local -n _out_files="$1"
@@ -403,7 +405,7 @@ find_uncompressed_eml() {
   local find_pid
   mapfile -d '' _out_files < <(
     "${BSD_FIND}" "${messages_dir}" -type f -name '*.eml' \
-      ! -flags +compressed "$@" -print0
+      ! -flags +compressed -size +0 "$@" -print0
   )
   find_pid=$!
   wait "${find_pid}"
@@ -413,7 +415,7 @@ find_uncompressed_eml() {
 # Compresses .eml files that are not compressed yet and reports savings.
 #######################################
 compress_mail() {
-  local before after pending
+  local before after pending remaining
   local -a files=()
   if ! find_uncompressed_eml files; then
     err "failed to scan ${messages_dir}"
@@ -426,9 +428,22 @@ compress_mail() {
   fi
   before="$(used_kb "${messages_dir}")"
   log "compressing ${pending} .eml files with ${threads} threads"
+  # With -J, afsctool queues file arguments to worker threads and then checks
+  # the compressed flag before the workers finish, printing a false
+  # "Unable to compress file" line on stdout for most files. Real errors go to
+  # stderr; the rescan below reports what actually remains uncompressed.
   printf '%s\0' "${files[@]}" |
-    xargs -0 -r -n 500 afsctool -c -T LZFSE -J"${threads}" ||
-    err "afsctool reported errors; run 'matez init' again to retry skipped files"
+    xargs -0 -r -n 500 afsctool -c -T LZFSE -J"${threads}" >/dev/null ||
+    err "afsctool reported errors"
+  if ! find_uncompressed_eml files; then
+    err "failed to rescan ${messages_dir}"
+    exit 1
+  fi
+  remaining="${#files[@]}"
+  if ((remaining > 0)); then
+    err "${remaining} .eml files are still uncompressed;" \
+      "run 'matez init' again to retry"
+  fi
   after="$(used_kb "${messages_dir}")"
   log "used before: $((before / 1024)) MB, after: $((after / 1024)) MB," \
     "saved: $(((before - after) / 1024)) MB"
