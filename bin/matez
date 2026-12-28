@@ -48,6 +48,7 @@ readonly GUI_DOMAIN
 readonly DEFAULT_MESSAGES_DIR="${HOME}/Library/Application Support/MailMate/Messages"
 readonly SETTLE_SECONDS="${MATEZ_SETTLE_SECONDS:-90}"
 readonly RECENT_MINUTES="${MATEZ_RECENT_MINUTES:-2880}"
+readonly QUIT_SECONDS="${MATEZ_QUIT_SECONDS:-180}"
 # `find -flags` is BSD-only; Homebrew's GNU findutils can shadow `find` on
 # PATH and lacks it. Use macOS's system find to detect APFS-compressed files.
 readonly BSD_FIND="${MATEZ_FIND_BIN:-/usr/bin/find}"
@@ -356,22 +357,31 @@ pause_agent() {
 }
 
 #######################################
-# Quits MailMate only if it is running and waits up to 60 seconds.
+# Quits MailMate only if it is running and waits up to QUIT_SECONDS for it
+# to exit. MailMate answers the Quit Apple event with NSTerminateCancel and
+# then terminates on its own once IMAP connections are closed, so osascript
+# reports "User canceled (-128)" even though the quit proceeds. The process
+# exit, not the osascript status, decides success.
 #######################################
 quit_mailmate() {
   local i
+  if [[ ! "${QUIT_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+    err "MATEZ_QUIT_SECONDS must be a positive integer (got: ${QUIT_SECONDS})"
+    exit 2
+  fi
   if ! pgrep -xq MailMate; then
     log "MailMate is not running"
     return 0
   fi
-  log "quitting MailMate"
+  log "quitting MailMate (this can take a while as it closes IMAP connections)"
   mailmate_was_running=true
-  osascript -e 'tell application "MailMate" to quit'
-  for ((i = 0; i < 60; i++)); do
+  osascript -e 'tell application "MailMate" to quit' >/dev/null 2>&1 || true
+  for ((i = 0; i < QUIT_SECONDS; i++)); do
     pgrep -xq MailMate || return 0
     sleep 1
   done
-  err "MailMate did not quit within 60 seconds"
+  err "MailMate did not quit within ${QUIT_SECONDS} seconds" \
+    "(set MATEZ_QUIT_SECONDS to wait longer)"
   exit 1
 }
 

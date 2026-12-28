@@ -100,7 +100,9 @@ matez --version     # print version
 `matez init` is idempotent and safe to re-run:
 
 - it installs `afsctool` and `fswatch` only if missing
-- it quits MailMate only if it is running (and reopens it)
+- it quits MailMate only if it is running (and reopens it). MailMate often
+  takes a while to quit because it closes its IMAP connections first. `matez`
+  waits up to 180 seconds; set `MATEZ_QUIT_SECONDS` to wait longer
 - it pauses the watcher while it works
 - it compresses only `.eml` files that are not compressed yet
 - it installs the watcher copy and LaunchAgent only when they differ from

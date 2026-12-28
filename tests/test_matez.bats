@@ -28,6 +28,8 @@ setup() {
   unset MATEZ_TEST_FSWATCH_CREATE_EML
   unset MATEZ_SETTLE_SECONDS
   unset MATEZ_RECENT_MINUTES
+  unset MATEZ_QUIT_SECONDS
+  unset MATEZ_TEST_OSASCRIPT_CANCEL
   : >"$MATEZ_TEST_AFSCTOOL_LOG"
   : >"$MATEZ_TEST_LAUNCHCTL_LOG"
   : >"$MATEZ_TEST_OSASCRIPT_LOG"
@@ -225,6 +227,35 @@ setup() {
   grep -qF "bootstrap" "$MATEZ_TEST_LAUNCHCTL_LOG"
   grep -qF "quit" "$MATEZ_TEST_OSASCRIPT_LOG"
   grep -qF -- "-a MailMate" "$MATEZ_TEST_OPEN_LOG"
+}
+
+@test "init continues when MailMate cancels the Quit Apple event but still exits" {
+  export MATEZ_TEST_MAILMATE_STATE_FILE="$BATS_TEST_TMPDIR/mailmate.state"
+  export MATEZ_TEST_OSASCRIPT_CANCEL=1
+  printf '1\n' >"$MATEZ_TEST_MAILMATE_STATE_FILE"
+  printf 'x' >"$MESSAGES_DIR/a.eml"
+
+  run "$MATEZ" init -d "$MESSAGES_DIR"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"closes IMAP connections"* ]]
+  [[ "$output" != *"User canceled"* ]]
+  grep -qF "a.eml" "$MATEZ_TEST_AFSCTOOL_LOG"
+  grep -qF -- "-a MailMate" "$MATEZ_TEST_OPEN_LOG"
+  [ -f "$HOME/Library/LaunchAgents/local.matez.plist" ]
+}
+
+@test "init fails when MailMate does not quit within MATEZ_QUIT_SECONDS" {
+  export MATEZ_TEST_MAILMATE_STATE_FILE="$BATS_TEST_TMPDIR/mailmate.state"
+  export MATEZ_TEST_OSASCRIPT_CANCEL=1
+  export MATEZ_QUIT_SECONDS=1
+  printf '1\n' >"$MATEZ_TEST_MAILMATE_STATE_FILE"
+  # Keep MailMate "running" by making the state file unwritable to the stub.
+  chmod 444 "$MATEZ_TEST_MAILMATE_STATE_FILE"
+
+  run "$MATEZ" init -d "$MESSAGES_DIR"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"did not quit within 1 seconds"* ]]
+  [ ! -d "$TMPDIR/matez-init.lock" ]
 }
 
 @test "init fails when the target is not APFS and still releases the lock" {

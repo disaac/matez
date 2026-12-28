@@ -7,4 +7,9 @@ fi
 if [ -n "${MATEZ_TEST_MAILMATE_STATE_FILE:-}" ]; then
   printf '0\n' >"${MATEZ_TEST_MAILMATE_STATE_FILE}"
 fi
+# Mimic MailMate cancelling the Quit Apple event while still terminating.
+if [ "${MATEZ_TEST_OSASCRIPT_CANCEL:-0}" = "1" ]; then
+  printf '31:35: execution error: MailMate got an error: User canceled. (-128)\n' >&2
+  exit 1
+fi
 exit 0
