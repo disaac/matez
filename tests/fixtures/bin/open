@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Test stub for macOS open(1). Logs invocations without launching real apps.
+if [ -n "${MATEZ_TEST_OPEN_LOG:-}" ]; then
+  printf '%s\n' "$*" >>"${MATEZ_TEST_OPEN_LOG}"
+fi
+exit 0

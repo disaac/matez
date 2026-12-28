@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Test stub for install(1). Implements the subset used by the script:
+#   install -m MODE SRC DST
+mode=755
+if [ "$1" = "-m" ]; then
+  mode="$2"
+  shift 2
+fi
+cp "$1" "$2"
+chmod "$mode" "$2"

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Test stub for fswatch. Logs invocation arguments, optionally emits a test
+# file event (and creates a backdated file if MATEZ_TEST_FSWATCH_CREATE_EML
+# is set), then exits so `matez watch` finishes cleanly in tests.
+if [ -n "${MATEZ_TEST_FSWATCH_LOG:-}" ]; then
+  printf '%s\n' "$*" >>"${MATEZ_TEST_FSWATCH_LOG}"
+fi
+if [ -n "${MATEZ_TEST_FSWATCH_CREATE_EML:-}" ]; then
+  printf 'event-mail' >"${MATEZ_TEST_FSWATCH_CREATE_EML}"
+  # Backdate mtime by 2 minutes so `find -mmin +1` picks it up in the batch pass.
+  touch -A -0200 "${MATEZ_TEST_FSWATCH_CREATE_EML}"
+  printf '%s\n' "${MATEZ_TEST_FSWATCH_CREATE_EML}"
+fi
+exit 0

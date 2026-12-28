@@ -1,0 +1,26 @@
+[tools]
+arbitre = "3.2.0"
+bats = "1.14.0"
+prek = "0.6.2"
+shellcheck = "0.12.0"
+shfmt = "3.15.0"
+
+[tasks.test]
+description = "Run the BATS test suite"
+run = "bats tests/"
+
+[tasks.lint]
+description = "Run shellcheck, shfmt, and arbitre checks"
+run = """
+shellcheck bin/matez package.sh scripts/*.sh tests/fixtures/bin/*
+shfmt -d -i 2 -ci bin/matez package.sh scripts/*.sh tests/fixtures/bin/*
+arbitre
+"""
+
+[tasks.fmt]
+description = "Format shell scripts with shfmt"
+run = "shfmt -w -i 2 -ci bin/matez package.sh scripts/*.sh tests/fixtures/bin/*"
+
+[tasks.check]
+description = "Run all linters and tests"
+depends = ["lint", "test"]

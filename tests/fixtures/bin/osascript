@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Test stub for osascript. Logs invocations and simulates MailMate quitting
+# cleanly via MATEZ_TEST_MAILMATE_STATE_FILE without touching real apps.
+if [ -n "${MATEZ_TEST_OSASCRIPT_LOG:-}" ]; then
+  printf '%s\n' "$*" >>"${MATEZ_TEST_OSASCRIPT_LOG}"
+fi
+if [ -n "${MATEZ_TEST_MAILMATE_STATE_FILE:-}" ]; then
+  printf '0\n' >"${MATEZ_TEST_MAILMATE_STATE_FILE}"
+fi
+exit 0

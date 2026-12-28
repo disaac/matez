@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Test stub for df. Emits a fake device on the second line; the script reads
+# the device from `df ... | awk 'NR == 2 { print $1 }'`.
+printf 'Filesystem 512-blocks Used Available Capacity Mounted on\n'
+printf '/dev/disk99s9 1 1 1 1 /\n'

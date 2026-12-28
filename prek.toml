@@ -1,0 +1,38 @@
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "trailing-whitespace" },
+  { id = "end-of-file-fixer" },
+  { id = "mixed-line-ending", args = ["--fix=lf"] },
+  { id = "check-merge-conflict" },
+  { id = "check-yaml" },
+  { id = "check-json" },
+  { id = "check-toml" },
+  { id = "check-executables-have-shebangs" },
+]
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "shellcheck"
+name = "shellcheck"
+language = "system"
+entry = "mise exec -- shellcheck"
+types = ["shell"]
+exclude_types = ["bats"]
+
+[[repos.hooks]]
+id = "shfmt"
+name = "shfmt"
+language = "system"
+entry = "mise exec -- shfmt -d -i 2 -ci"
+types = ["shell"]
+exclude_types = ["bats"]
+
+[[repos.hooks]]
+id = "arbitre"
+name = "arbitre"
+language = "system"
+entry = "mise exec -- arbitre"
+files = '^\.github/(workflows/.*\.ya?ml|dependabot\.ya?ml)$'

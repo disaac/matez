@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Test stub for Homebrew. Logs invocations without touching real Homebrew.
+if [ -n "${MATEZ_TEST_BREW_LOG:-}" ]; then
+  printf '%s\n' "$*" >>"${MATEZ_TEST_BREW_LOG}"
+fi
+exit "${MATEZ_TEST_BREW_EXIT:-0}"

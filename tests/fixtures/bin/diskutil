@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Test stub for diskutil. Emits the filesystem type consumed by `check_target`.
+# MATEZ_TEST_FS_TYPE overrides it (default: apfs).
+printf '   Type (Bundle):             %s\n' "${MATEZ_TEST_FS_TYPE:-apfs}"

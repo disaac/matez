@@ -1,0 +1,686 @@
+#!/usr/bin/env bash
+#
+# matez - compress MailMate email on APFS to save disk space.
+#
+# Usage:
+#   matez init [-d messages_dir] [-j threads]   Set up: install dependencies,
+#                                               compress existing mail, and
+#                                               install the watcher + LaunchAgent.
+#   matez start                                 Start the watcher LaunchAgent.
+#   matez stop                                  Stop the watcher LaunchAgent.
+#   matez watch                                 Run the watcher in the foreground
+#                                               (normally launched by launchd).
+#   matez --version                             Print the matez version.
+
+# Require Bash 5.0+ before executing any modern Bash syntax so macOS /bin/bash
+# (3.2) and non-Bash shells fail cleanly with an actionable message.
+if [ -z "${BASH_VERSION:-}" ]; then
+  printf 'ERROR: matez requires Bash 5.0 or newer (not running under Bash)\n' >&2
+  exit 1
+fi
+case "${BASH_VERSION%%.*}" in
+  '' | *[!0-9]*)
+    printf 'ERROR: matez requires Bash 5.0 or newer (unrecognized Bash version: %s)\n' \
+      "${BASH_VERSION}" >&2
+    exit 1
+    ;;
+esac
+if [ "${BASH_VERSION%%.*}" -lt 5 ]; then
+  printf 'ERROR: matez requires Bash 5.0 or newer (found %s; install with: brew install bash)\n' \
+    "${BASH_VERSION}" >&2
+  exit 1
+fi
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+readonly VERSION="0.1.0"
+readonly LABEL="local.matez"
+readonly AGENT_SCRIPT="${HOME}/.local/bin/matez"
+readonly AGENT_PLIST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
+readonly AGENT_LOG="${HOME}/Library/Logs/matez.log"
+readonly TMP_ROOT="${TMPDIR:-/tmp}"
+readonly LOCK_DIR="${TMP_ROOT%/}/matez-init.lock"
+GUI_DOMAIN="gui/$(id -u)"
+readonly GUI_DOMAIN
+
+readonly DEFAULT_MESSAGES_DIR="${HOME}/Library/Application Support/MailMate/Messages"
+readonly SETTLE_SECONDS="${MATEZ_SETTLE_SECONDS:-90}"
+readonly RECENT_MINUTES="${MATEZ_RECENT_MINUTES:-2880}"
+# `find -flags` is BSD-only; Homebrew's GNU findutils can shadow `find` on
+# PATH and lacks it. Use macOS's system find to detect APFS-compressed files.
+readonly BSD_FIND="${MATEZ_FIND_BIN:-/usr/bin/find}"
+
+messages_dir="${MAILMATE_MESSAGES_DIR:-${DEFAULT_MESSAGES_DIR}}"
+threads=4
+agent_was_loaded=false
+mailmate_was_running=false
+tmp_plist=""
+
+#######################################
+# Prints a message to stdout.
+#######################################
+log() {
+  printf '==> %s\n' "$*"
+}
+
+#######################################
+# Prints an error to stderr.
+#######################################
+err() {
+  printf 'ERROR: %s\n' "$*" >&2
+}
+
+#######################################
+# Prints a timestamped message to stdout (used by the watcher).
+#######################################
+wlog() {
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+
+#######################################
+# Prints a timestamped error to stderr (used by the watcher).
+#######################################
+werr() {
+  printf '%s ERROR %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2
+}
+
+#######################################
+# Prints the top-level help.
+#######################################
+usage() {
+  cat <<'EOF'
+matez - compress MailMate email on APFS to save disk space
+
+Usage:
+  matez init [-d messages_dir] [-j threads]   Set up and install the watcher.
+  matez start                                 Start the watcher LaunchAgent.
+  matez stop                                  Stop the watcher LaunchAgent.
+  matez watch                                 Run the watcher in the foreground.
+  matez --version                             Print the matez version.
+
+Run `matez init -h` for setup options.
+EOF
+}
+
+#######################################
+# Prints the `init` help.
+#######################################
+usage_init() {
+  cat <<'EOF'
+Usage: matez init [-d messages_dir] [-j threads]
+
+Set up APFS compression for MailMate email:
+  * install afsctool and fswatch (via Homebrew) if missing
+  * verify the Messages folder is on an APFS volume
+  * compress .eml files that are not compressed yet
+  * install the watcher and its LaunchAgent
+
+Options:
+  -d  MailMate Messages folder (default: MailMate's standard location)
+  -j  afsctool worker threads (default: 4)
+EOF
+}
+
+#######################################
+# Prints simple subcommand help.
+#######################################
+usage_subcommand() {
+  local subcmd="$1" desc="$2"
+  printf 'Usage: matez %s\n\n%s\n' "${subcmd}" "${desc}"
+}
+
+#######################################
+# Stops if this is not macOS.
+#######################################
+require_macos() {
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    err "matez only runs on macOS"
+    exit 1
+  fi
+}
+
+#######################################
+# Resolves the real path of this script, following symlinks. Required so
+# that `matez init` can install the watcher copy even when `matez` is
+# reached through a symlink (basher, bpkg, mise shims, etc.).
+#######################################
+self_path() {
+  local src="${BASH_SOURCE[0]}" dir
+  while [[ -L "${src}" ]]; do
+    dir="$(cd -P -- "$(dirname -- "${src}")" 2>/dev/null && pwd)" || return 1
+    src="$(readlink "${src}")"
+    [[ "${src}" == /* ]] || src="${dir%/}/${src}"
+  done
+  dir="$(cd -P -- "$(dirname -- "${src}")" 2>/dev/null && pwd)" || return 1
+  printf '%s' "${dir%/}/$(basename -- "${src}")"
+}
+
+#######################################
+# Resolves the absolute path of the running modern Bash binary without
+# dereferencing symlinks (preserving stable paths like /opt/homebrew/bin/bash).
+#######################################
+resolve_bash_path() {
+  local candidate="${BASH:-}" dir
+  if [[ -z "${candidate}" ]]; then
+    candidate="$(command -v bash)" || return 1
+  fi
+  if [[ "${candidate}" != /* ]]; then
+    if [[ "${candidate}" == */* ]]; then
+      dir="$(cd -- "$(dirname -- "${candidate}")" 2>/dev/null && pwd)" || return 1
+      candidate="${dir%/}/$(basename -- "${candidate}")"
+    else
+      candidate="$(command -v "${candidate}")" || return 1
+    fi
+  fi
+  printf '%s' "${candidate}"
+}
+
+#######################################
+# Parses `matez init` flags.
+#######################################
+parse_init_args() {
+  local opt OPTIND=1
+  while getopts ':d:j:h' opt; do
+    case "${opt}" in
+      d) messages_dir="${OPTARG}" ;;
+      j) threads="${OPTARG}" ;;
+      h)
+        usage_init
+        exit 0
+        ;;
+      :)
+        err "option -${OPTARG} requires an argument"
+        usage_init >&2
+        exit 2
+        ;;
+      ?)
+        err "unknown option: -${OPTARG}"
+        usage_init >&2
+        exit 2
+        ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+  if (($# > 0)); then
+    err "unexpected argument: $1"
+    usage_init >&2
+    exit 2
+  fi
+  if [[ ! "${threads}" =~ ^[1-9][0-9]*$ ]]; then
+    err "-j must be a positive number"
+    exit 2
+  fi
+}
+
+#######################################
+# Validates that a no-argument subcommand received no unexpected arguments.
+#######################################
+parse_no_args() {
+  local subcmd="$1" desc="$2"
+  shift 2
+  if (($# == 0)); then
+    return 0
+  fi
+  case "$1" in
+    -h | --help)
+      usage_subcommand "${subcmd}" "${desc}"
+      exit 0
+      ;;
+    *)
+      err "unexpected argument for ${subcmd}: $1"
+      usage_subcommand "${subcmd}" "${desc}" >&2
+      exit 2
+      ;;
+  esac
+}
+
+#######################################
+# Makes sure only one setup runs at a time.
+#######################################
+take_lock() {
+  if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
+    err "another setup is running (remove ${LOCK_DIR} if that is wrong)"
+    exit 1
+  fi
+}
+
+#######################################
+# Restores the watcher and MailMate, then removes temp files and the lock.
+# Runs on exit.
+#######################################
+cleanup() {
+  if [[ -n "${tmp_plist}" && -e "${tmp_plist}" ]]; then
+    rm -f -- "${tmp_plist}"
+    tmp_plist=""
+  fi
+  if [[ "${agent_was_loaded}" == true && -f "${AGENT_PLIST}" ]] &&
+    ! agent_loaded; then
+    log "resuming watcher agent"
+    launchctl bootstrap "${GUI_DOMAIN}" "${AGENT_PLIST}" || err "could not resume agent"
+  fi
+  if [[ "${mailmate_was_running}" == true ]]; then
+    log "reopening MailMate"
+    open -a MailMate || err "could not reopen MailMate"
+  fi
+  rmdir "${LOCK_DIR}" 2>/dev/null || true
+}
+
+#######################################
+# Puts Homebrew on PATH if not already available (launchd and minimal shells
+# may not include Homebrew directories).
+#######################################
+load_brew() {
+  if command -v brew >/dev/null 2>&1; then
+    return 0
+  fi
+  local brew_bin
+  for brew_bin in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    [[ -x "${brew_bin}" ]] || continue
+    eval "$("${brew_bin}" shellenv)"
+    return 0
+  done
+  return 1
+}
+
+#######################################
+# Installs afsctool and fswatch only if they are not on PATH.
+#######################################
+ensure_tools() {
+  local tool
+  local -a missing=()
+  for tool in afsctool fswatch; do
+    command -v "${tool}" >/dev/null 2>&1 || missing+=("${tool}")
+  done
+  if ((${#missing[@]} > 0)); then
+    # Only reach for Homebrew when a tool is missing, so `matez init` does
+    # not mutate PATH when everything is already installed.
+    load_brew || true
+    missing=()
+    for tool in afsctool fswatch; do
+      command -v "${tool}" >/dev/null 2>&1 || missing+=("${tool}")
+    done
+  fi
+  if ((${#missing[@]} == 0)); then
+    log "afsctool and fswatch already installed"
+    return 0
+  fi
+  if ! command -v brew >/dev/null 2>&1; then
+    err "missing ${missing[*]} and Homebrew is not installed; see https://brew.sh"
+    exit 1
+  fi
+  log "installing ${missing[*]}"
+  brew install "${missing[@]}"
+}
+
+#######################################
+# Stops unless the Messages folder is on an APFS volume.
+#######################################
+check_target() {
+  local device="" fs_type=""
+  if [[ ! -d "${messages_dir}" ]]; then
+    err "folder not found: ${messages_dir} (use -d for a custom location)"
+    exit 1
+  fi
+  if ! device="$(df -P -- "${messages_dir}" | awk 'NR == 2 { print $1 }')" ||
+    [[ -z "${device}" ]]; then
+    err "could not determine volume for ${messages_dir}"
+    exit 1
+  fi
+  fs_type="$(diskutil info "${device}" 2>/dev/null |
+    awk -F': *' '/Type \(Bundle\)/ { print $2 }' || true)"
+  if [[ "${fs_type}" != "apfs" ]]; then
+    err "${messages_dir} is on '${fs_type:-unknown}', not APFS"
+    exit 1
+  fi
+  log "target: ${messages_dir} (APFS)"
+}
+
+#######################################
+# Reports whether the watcher LaunchAgent is loaded.
+#######################################
+agent_loaded() {
+  launchctl print "${GUI_DOMAIN}/${LABEL}" >/dev/null 2>&1
+}
+
+#######################################
+# Pauses the watcher so it does not compress the same files at once.
+#######################################
+pause_agent() {
+  if agent_loaded; then
+    log "pausing watcher agent"
+    agent_was_loaded=true
+    launchctl bootout "${GUI_DOMAIN}/${LABEL}"
+  fi
+}
+
+#######################################
+# Quits MailMate only if it is running and waits up to 60 seconds.
+#######################################
+quit_mailmate() {
+  local i
+  if ! pgrep -xq MailMate; then
+    log "MailMate is not running"
+    return 0
+  fi
+  log "quitting MailMate"
+  mailmate_was_running=true
+  osascript -e 'tell application "MailMate" to quit'
+  for ((i = 0; i < 60; i++)); do
+    pgrep -xq MailMate || return 0
+    sleep 1
+  done
+  err "MailMate did not quit within 60 seconds"
+  exit 1
+}
+
+#######################################
+# Prints the disk space a folder actually uses, in KB.
+#######################################
+used_kb() {
+  du -sk -- "$1" | awk '{ print $1 }'
+}
+
+#######################################
+# Populates a nameref array with uncompressed .eml paths in a single NUL-safe
+# directory walk. Additional arguments are forwarded to find.
+#######################################
+find_uncompressed_eml() {
+  local -n _out_files="$1"
+  shift
+  _out_files=()
+  local find_pid
+  mapfile -d '' _out_files < <(
+    "${BSD_FIND}" "${messages_dir}" -type f -name '*.eml' \
+      ! -flags +compressed "$@" -print0
+  )
+  find_pid=$!
+  wait "${find_pid}"
+}
+
+#######################################
+# Compresses .eml files that are not compressed yet and reports savings.
+#######################################
+compress_mail() {
+  local before after pending
+  local -a files=()
+  if ! find_uncompressed_eml files; then
+    err "failed to scan ${messages_dir}"
+    exit 1
+  fi
+  pending="${#files[@]}"
+  if ((pending == 0)); then
+    log "all .eml files are already compressed"
+    return 0
+  fi
+  before="$(used_kb "${messages_dir}")"
+  log "compressing ${pending} .eml files with ${threads} threads"
+  printf '%s\0' "${files[@]}" |
+    xargs -0 -r -n 500 afsctool -c -T LZFSE -J"${threads}" ||
+    err "afsctool reported errors; run 'matez init' again to retry skipped files"
+  after="$(used_kb "${messages_dir}")"
+  log "used before: $((before / 1024)) MB, after: $((after / 1024)) MB," \
+    "saved: $(((before - after) / 1024)) MB"
+}
+
+#######################################
+# Escapes a string for embedding in plist XML.
+#######################################
+xml_escape() {
+  local s="${1}"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  s="${s//\'/&apos;}"
+  printf '%s' "${s}"
+}
+
+#######################################
+# Writes the LaunchAgent plist to stdout.
+#######################################
+render_plist() {
+  local bash_bin bash_dir plist_path label script_path dir log_path
+  bash_bin="$(resolve_bash_path)"
+  bash_dir="$(dirname -- "${bash_bin}")"
+  plist_path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+  case ":${plist_path}:" in
+    *":${bash_dir}:"*) ;;
+    *) plist_path="${bash_dir}:${plist_path}" ;;
+  esac
+
+  label="$(xml_escape "${LABEL}")"
+  bash_bin="$(xml_escape "${bash_bin}")"
+  script_path="$(xml_escape "${AGENT_SCRIPT}")"
+  plist_path="$(xml_escape "${plist_path}")"
+  dir="$(xml_escape "${messages_dir}")"
+  log_path="$(xml_escape "${AGENT_LOG}")"
+
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${bash_bin}</string>
+    <string>${script_path}</string>
+    <string>watch</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${plist_path}</string>
+    <key>MAILMATE_MESSAGES_DIR</key>
+    <string>${dir}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>${log_path}</string>
+  <key>StandardErrorPath</key>
+  <string>${log_path}</string>
+</dict>
+</plist>
+PLIST
+}
+
+#######################################
+# Installs or updates the watcher copy and plist only when they differ from
+# what is on disk.
+#######################################
+install_watcher() {
+  local self
+  self="$(self_path)"
+  mkdir -p "$(dirname -- "${AGENT_SCRIPT}")" "$(dirname -- "${AGENT_PLIST}")" \
+    "$(dirname -- "${AGENT_LOG}")"
+
+  if cmp -s "${self}" "${AGENT_SCRIPT}"; then
+    log "watcher script up to date"
+  else
+    log "installing ${AGENT_SCRIPT}"
+    install -m 755 "${self}" "${AGENT_SCRIPT}"
+  fi
+
+  tmp_plist="$(mktemp "${TMP_ROOT%/}/matez-plist.XXXXXX")"
+  render_plist >"${tmp_plist}"
+  plutil -lint -s "${tmp_plist}"
+  if cmp -s "${tmp_plist}" "${AGENT_PLIST}"; then
+    log "LaunchAgent plist up to date"
+  else
+    log "installing ${AGENT_PLIST}"
+    install -m 644 "${tmp_plist}" "${AGENT_PLIST}"
+  fi
+  rm -f -- "${tmp_plist}"
+  tmp_plist=""
+}
+
+#######################################
+# `matez init` - one-time setup.
+#######################################
+cmd_init() {
+  parse_init_args "$@"
+  require_macos
+  take_lock
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  ensure_tools
+  check_target
+  pause_agent
+  quit_mailmate
+  compress_mail
+  install_watcher
+  if [[ "${agent_was_loaded}" == false ]]; then
+    log "watcher not running; start it with: matez start"
+  fi
+  log "done"
+}
+
+#######################################
+# `matez start` - boot the watcher LaunchAgent.
+#######################################
+cmd_start() {
+  parse_no_args "start" "Start the watcher LaunchAgent." "$@"
+  require_macos
+  if [[ ! -f "${AGENT_PLIST}" ]]; then
+    err "not set up yet; run: matez init"
+    exit 1
+  fi
+  if agent_loaded; then
+    log "watcher is running; restarting it"
+    launchctl kickstart -k "${GUI_DOMAIN}/${LABEL}"
+  else
+    log "starting watcher"
+    launchctl bootstrap "${GUI_DOMAIN}" "${AGENT_PLIST}"
+  fi
+  log "watcher started"
+}
+
+#######################################
+# `matez stop` - stop the watcher LaunchAgent.
+#######################################
+cmd_stop() {
+  parse_no_args "stop" "Stop the watcher LaunchAgent." "$@"
+  require_macos
+  if agent_loaded; then
+    log "stopping watcher"
+    launchctl bootout "${GUI_DOMAIN}/${LABEL}"
+  else
+    log "watcher is not running"
+  fi
+}
+
+#######################################
+# Compresses .eml files under messages_dir that are not compressed yet.
+#######################################
+compress_eml() {
+  local -a files=()
+  if ! find_uncompressed_eml files "$@"; then
+    werr "find reported errors while scanning ${messages_dir}"
+    return 0
+  fi
+  if ((${#files[@]} == 0)); then
+    return 0
+  fi
+  if ! printf '%s\0' "${files[@]}" |
+    xargs -0 -r -n 500 afsctool -c -T LZFSE; then
+    werr "afsctool reported errors"
+  fi
+}
+
+#######################################
+# `matez watch` - the watcher loop, normally run by launchd.
+#######################################
+cmd_watch() {
+  local tool
+  parse_no_args "watch" "Run the watcher in the foreground (normally launched by launchd)." "$@"
+  require_macos
+  if [[ ! "${SETTLE_SECONDS}" =~ ^[0-9]+$ ]]; then
+    werr "MATEZ_SETTLE_SECONDS must be a non-negative integer (got: ${SETTLE_SECONDS})"
+    exit 2
+  fi
+  if [[ ! "${RECENT_MINUTES}" =~ ^[1-9][0-9]*$ ]]; then
+    werr "MATEZ_RECENT_MINUTES must be a positive integer (got: ${RECENT_MINUTES})"
+    exit 2
+  fi
+  for tool in afsctool fswatch; do
+    if ! command -v "${tool}" >/dev/null 2>&1; then
+      werr "${tool} not found; run: brew install ${tool}"
+      exit 1
+    fi
+  done
+  if [[ ! -d "${messages_dir}" ]]; then
+    werr "folder not found: ${messages_dir}"
+    exit 1
+  fi
+
+  wlog "full pass: ${messages_dir}"
+  compress_eml
+  wlog "watching for new mail"
+
+  fswatch --recursive --one-per-batch --latency 15 \
+    --event Created --event Updated --event Renamed --event MovedTo \
+    --exclude '.*' --include '\.eml$' \
+    "${messages_dir}" |
+    while read -r _; do
+      if ((SETTLE_SECONDS > 0)); then
+        sleep "${SETTLE_SECONDS}"
+      fi
+      compress_eml -mmin +1 -mmin "-${RECENT_MINUTES}"
+    done
+}
+
+#######################################
+# Dispatches to a subcommand.
+#######################################
+main() {
+  local cmd="${1:-}"
+  case "${cmd}" in
+    init)
+      shift
+      cmd_init "$@"
+      ;;
+    start)
+      shift
+      cmd_start "$@"
+      ;;
+    stop)
+      shift
+      cmd_stop "$@"
+      ;;
+    watch)
+      shift
+      cmd_watch "$@"
+      ;;
+    -V | --version | version)
+      printf 'matez %s\n' "${VERSION}"
+      ;;
+    -h | --help | help | "")
+      usage
+      exit 0
+      ;;
+    *)
+      err "unknown command: ${cmd}"
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

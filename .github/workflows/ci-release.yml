@@ -1,0 +1,200 @@
+name: CI and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*.*.*"
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+
+      - name: Validate prek config and run hooks
+        run: |
+          prek validate-config prek.toml
+          prek run --all-files
+
+  test:
+    name: Test (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure modern Bash (5.0+)
+        run: |
+          if [ -d /opt/homebrew/bin ]; then
+            printf '%s\n' "/opt/homebrew/bin" >>"$GITHUB_PATH"
+            export PATH="/opt/homebrew/bin:$PATH"
+          elif [ -d /usr/local/bin ]; then
+            printf '%s\n' "/usr/local/bin" >>"$GITHUB_PATH"
+            export PATH="/usr/local/bin:$PATH"
+          fi
+          if ! bash -c '((BASH_VERSINFO[0] >= 5))' 2>/dev/null; then
+            brew install bash
+          fi
+          bash --version | head -n 2
+
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+
+      - name: Run BATS test suite
+        run: mise run test
+
+  release-nightly:
+    name: Release Nightly
+    needs:
+      - lint
+      - test
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Package and publish rolling nightly release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          target_sha="$(git rev-parse HEAD)"
+          short_sha="$(git rev-parse --short=7 HEAD)"
+
+          if [[ "${EVENT_NAME}" == "schedule" ]]; then
+            existing_sha="$(gh api "repos/${REPO}/git/ref/tags/nightly" --jq '.object.sha' 2>/dev/null || true)"
+            if [[ "${existing_sha}" == "${target_sha}" ]] && gh release view nightly >/dev/null 2>&1; then
+              echo "Nightly release already up to date at ${short_sha}"
+              exit 0
+            fi
+          fi
+
+          bash scripts/package-release.sh nightly dist "nightly+${short_sha}"
+
+          if gh api "repos/${REPO}/git/ref/tags/nightly" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${REPO}/git/refs/tags/nightly" \
+              -f sha="${target_sha}" \
+              -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${REPO}/git/refs" \
+              -f ref="refs/tags/nightly" \
+              -f sha="${target_sha}" >/dev/null
+          fi
+
+          notes="$(cat <<EOF
+          Rolling nightly build from \`main\` at \`${short_sha}\`.
+
+          Install or update with mise:
+
+          \`\`\`sh
+          mise use -g 'github:${REPO}[prerelease=true]@nightly'
+          mise install -f 'github:${REPO}[prerelease=true]@nightly'
+          \`\`\`
+          EOF
+          )"
+
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release upload nightly dist/matez-nightly.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release edit nightly \
+              --prerelease \
+              --latest=false \
+              --title "Nightly (${short_sha})" \
+              --notes "${notes}"
+          else
+            gh release create nightly dist/matez-nightly.tar.gz dist/SHA256SUMS.txt \
+              --prerelease \
+              --latest=false \
+              --title "Nightly (${short_sha})" \
+              --notes "${notes}"
+          fi
+
+  release-version:
+    name: Release SemVer Tag
+    needs:
+      - lint
+      - test
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate tag and publish versioned release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "${TAG_NAME}" =~ ${semver_re} ]]; then
+            echo "ERROR: tag '${TAG_NAME}' does not match semantic versioning (vMAJOR.MINOR.PATCH)" >&2
+            exit 1
+          fi
+
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "ERROR: tag '${TAG_NAME}' is not reachable from the main branch" >&2
+            exit 1
+          fi
+
+          display_version="${TAG_NAME#v}"
+          bash scripts/package-release.sh "${TAG_NAME}" dist "${display_version}"
+
+          release_flags=(
+            --verify-tag
+            --generate-notes
+            --title "${TAG_NAME}"
+          )
+          # A hyphen before any build metadata indicates a SemVer prerelease.
+          tag_without_build="${display_version%%+*}"
+          if [[ "${tag_without_build}" == *-* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          else
+            release_flags+=(--latest)
+          fi
+
+          gh release create "${TAG_NAME}" \
+            "dist/matez-${TAG_NAME}.tar.gz" \
+            "dist/SHA256SUMS.txt" \
+            "${release_flags[@]}"

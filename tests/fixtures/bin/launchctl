@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Test stub for launchctl.
+#   * `print` reports loaded state via MATEZ_TEST_AGENT_STATE_FILE (if set) or
+#     MATEZ_TEST_AGENT_LOADED (1=loaded).
+#   * all other commands are logged to MATEZ_TEST_LAUNCHCTL_LOG and update
+#     MATEZ_TEST_AGENT_STATE_FILE when configured.
+if [ "${1:-}" = "print" ]; then
+  if [ -n "${MATEZ_TEST_AGENT_STATE_FILE:-}" ] && [ -f "${MATEZ_TEST_AGENT_STATE_FILE}" ]; then
+    state="$(cat "${MATEZ_TEST_AGENT_STATE_FILE}")"
+  else
+    state="${MATEZ_TEST_AGENT_LOADED:-0}"
+  fi
+  [ "${state}" = "1" ]
+  exit $?
+fi
+printf '%s\n' "$*" >>"${MATEZ_TEST_LAUNCHCTL_LOG:?}"
+if [ -n "${MATEZ_TEST_AGENT_STATE_FILE:-}" ]; then
+  case "${1:-}" in
+    bootout) printf '0\n' >"${MATEZ_TEST_AGENT_STATE_FILE}" ;;
+    bootstrap) printf '1\n' >"${MATEZ_TEST_AGENT_STATE_FILE}" ;;
+  esac
+fi
+exit 0

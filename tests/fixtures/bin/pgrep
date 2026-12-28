@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Test stub for pgrep. Reports whether MailMate is running using
+# MATEZ_TEST_MAILMATE_STATE_FILE (1=running), defaulting to not running.
+if [ -n "${MATEZ_TEST_MAILMATE_STATE_FILE:-}" ] && [ -f "${MATEZ_TEST_MAILMATE_STATE_FILE}" ]; then
+  state="$(cat "${MATEZ_TEST_MAILMATE_STATE_FILE}")"
+  [ "${state}" = "1" ]
+  exit $?
+fi
+exit 1

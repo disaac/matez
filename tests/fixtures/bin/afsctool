@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Test stub for afsctool. Logs its arguments (the file list passed by xargs)
+# to the file named by MATEZ_TEST_AFSCTOOL_LOG so tests can assert which
+# files would be compressed.
+printf '%s\n' "$@" >>"${MATEZ_TEST_AFSCTOOL_LOG:?}"
+exit "${MATEZ_TEST_AFSCTOOL_EXIT:-0}"

@@ -1,0 +1,8 @@
+{
+  "name": "matez",
+  "version": "0.1.0",
+  "description": "Compress MailMate email on APFS to save disk space",
+  "global": "true",
+  "install": "install -d \"$PREFIX/bin\" && install -m 755 bin/matez \"$PREFIX/bin/matez\"",
+  "scripts": ["bin/matez"]
+}
